@@ -1,0 +1,13 @@
+{
+  "name": "escape-rooms-3d",
+  "version": "1.0.0",
+  "private": true,
+  "description": "3D multiplayer escape rooms (browser + Node + Socket.IO + Three.js)",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "socket.io": "^4.7.5"
+  }
+}

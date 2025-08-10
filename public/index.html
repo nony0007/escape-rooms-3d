@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Escape Rooms 3D (Multiplayer)</title>
+    <link rel="stylesheet" href="style.css" />
+    <meta name="description" content="Multiplayer 3D escape rooms with food & water survival">
+    <script src="/socket.io/socket.io.js"></script>
+  </head>
+  <body>
+    <div id="ui">
+      <div class="title">Escape Rooms 3D</div>
+      <div class="bars">
+        <div class="bar"><span>Food</span><div id="food" class="fill"></div></div>
+        <div class="bar"><span>Water</span><div id="water" class="fill"></div></div>
+      </div>
+      <div class="hint" id="hint">Click to lock mouse and move (WASD)</div>
+      <div id="msg"></div>
+    </div>
+
+    <div id="overlay">
+      <div class="card">
+        <h1>Escape Rooms 3D</h1>
+        <p>WASD to move, mouse to look, E to interact.</p>
+        <ul>
+          <li>Find the <b>key</b> and open the <b>door</b>.</li>
+          <li>Collect <b>food</b> and <b>water</b> to survive.</li>
+          <li>Don't let your meters hit 0.</li>
+        </ul>
+        <button id="playBtn">Play</button>
+      </div>
+    </div>
+
+    <script type="module">
+      import * as THREE from 'https://unpkg.com/three@0.161.0/build/three.module.js';
+      import { PointerLockControls } from 'https://unpkg.com/three@0.161.0/examples/jsm/controls/PointerLockControls.js';
+
+      // Socket.IO
+      const socket = io();
+
+      // --- UI ---
+      const overlay = document.getElementById('overlay');
+      const playBtn = document.getElementById('playBtn');
+      const hint = document.getElementById('hint');
+      const msg = document.getElementById('msg');
+      const foodEl = document.getElementById('food');
+      const waterEl = document.getElementById('water');
+
+      // --- Three.js setup ---
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      document.body.appendChild(renderer.domElement);
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x090b12);
+
+      const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+      camera.position.set(0, 1.6, 5);
+
+      const controls = new PointerLockControls(camera, renderer.domElement);
+      controls.pointerSpeed = 0.5;
+
+      const hemi = new THREE.HemisphereLight(0xffffff, 0x222233, 0.8);
+      scene.add(hemi);
+      const dir = new THREE.DirectionalLight(0xffffff, 0.6);
+      dir.position.set(5, 10, 2);
+      scene.add(dir);
+
+      // Floor
+      const floorGeo = new THREE.PlaneGeometry(100, 100);
+      const floorMat = new THREE.MeshStandardMaterial({ color: 0x20242d, metalness: 0.1, roughness: 0.9 });
+      const floor = new THREE.Mesh(floorGeo, floorMat);
+      floor.rotation.x = -Math.PI/2;
+      scene.add(floor);
+
+      // Walls + door are built per-room
+      const roomGroup = new THREE.Group();
+      scene.add(roomGroup);
+
+      // Items
+      const itemsGroup = new THREE.Group();
+      scene.add(itemsGroup);
+
+      // Other players
+      const othersGroup = new THREE.Group();
+      scene.add(othersGroup);
+
+      // Player state
+      let myId = null;
+      let myAlive = true;
+      let doorOpen = false;
+      let doorMesh = null;
+      let keyMesh = null;
+      let size = 24;
+      let keyTakenBy = null;
+
+      let food = 100;
+      let water = 100;
+
+      function updateBars() {
+        foodEl.style.width = food + '%';
+        waterEl.style.width = water + '%';
+      }
+      updateBars();
+
+      // Build room
+      function buildRoom({size: s, doorPos}) {
+        size = s;
+        roomGroup.clear();
+        // 4 walls
+        const wallMat = new THREE.MeshStandardMaterial({ color: 0x283244, metalness: 0.2, roughness: 0.8 });
+        const wallGeo = new THREE.BoxGeometry(2*s, 3, 0.5);
+        const wall1 = new THREE.Mesh(wallGeo, wallMat); wall1.position.set(0, 1.5, -s); roomGroup.add(wall1);
+        const wall2 = new THREE.Mesh(wallGeo, wallMat); wall2.position.set(0, 1.5, s); roomGroup.add(wall2);
+        const sideGeo = new THREE.BoxGeometry(0.5, 3, 2*s);
+        const wall3 = new THREE.Mesh(sideGeo, wallMat); wall3.position.set(-s, 1.5, 0); roomGroup.add(wall3);
+        const wall4 = new THREE.Mesh(sideGeo, wallMat); wall4.position.set(s, 1.5, 0); roomGroup.add(wall4);
+
+        // Door (on wall4 side)
+        const doorGeo = new THREE.BoxGeometry(1.8, 2.5, 0.2);
+        const doorMat = new THREE.MeshStandardMaterial({ color: doorOpen ? 0x335533 : 0x552222 });
+        doorMesh = new THREE.Mesh(doorGeo, doorMat);
+        doorMesh.position.set(doorPos.x - 0.25, doorPos.y, doorPos.z);
+        roomGroup.add(doorMesh);
+      }
+
+      function spawnKey(key) {
+        if (keyMesh) itemsGroup.remove(keyMesh);
+        const geo = new THREE.TorusKnotGeometry(0.15, 0.05, 64, 16);
+        const mat = new THREE.MeshStandardMaterial({ color: 0xffd166, metalness: 0.8, roughness: 0.2, emissive: 0x201000, emissiveIntensity: 0.4 });
+        keyMesh = new THREE.Mesh(geo, mat);
+        keyMesh.position.set(key.x, key.y, key.z);
+        keyMesh.userData.type = 'key';
+        itemsGroup.add(keyMesh);
+      }
+
+      function spawnPickups(list, type) {
+        for (const p of list) {
+          const geo = type === 'food' ? new THREE.DodecahedronGeometry(0.18) : new THREE.OctahedronGeometry(0.18);
+          const mat = new THREE.MeshStandardMaterial({ color: type === 'food' ? 0x8fd694 : 0x6ec1ff, emissive: 0x000000 });
+          const m = new THREE.Mesh(geo, mat);
+          m.position.set(p.x, p.y, p.z);
+          m.userData.type = type;
+          m.userData.id = p.id;
+          itemsGroup.add(m);
+        }
+      }
+
+      function clearItems() { itemsGroup.clear(); }
+
+      // Movement
+      const keys = {};
+      document.addEventListener('keydown', (e) => keys[e.code] = true);
+      document.addEventListener('keyup',   (e) => keys[e.code] = false);
+
+      playBtn.addEventListener('click', () => {
+        overlay.style.display = 'none';
+        controls.lock();
+      });
+
+      controls.addEventListener('lock', () => { hint.style.display = 'none'; });
+      controls.addEventListener('unlock', () => { hint.style.display = 'block'; });
+
+      const velocity = new THREE.Vector3();
+      const dirVec = new THREE.Vector3();
+
+      let lastSend = 0;
+
+      function collideWithWalls(pos) {
+        const eps = 0.4;
+        pos.x = Math.max(-size+eps, Math.min(size-eps, pos.x));
+        pos.z = Math.max(-size+eps, Math.min(size-eps, pos.z));
+        return pos;
+      }
+
+      function animate() {
+        requestAnimationFrame(animate);
+
+        // movement
+        if (controls.isLocked) {
+          dirVec.set(0,0,0);
+          if (keys['KeyW']) dirVec.z -= 1;
+          if (keys['KeyS']) dirVec.z += 1;
+          if (keys['KeyA']) dirVec.x -= 1;
+          if (keys['KeyD']) dirVec.x += 1;
+          dirVec.normalize();
+
+          const speed = 3.2;
+          const delta = 1/60;
+          const move = new THREE.Vector3();
+          controls.getDirection(move);
+          // project forward/back on XZ
+          const forward = new THREE.Vector3(move.x, 0, move.z).normalize();
+          const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0,1,0)).multiplyScalar(-1);
+          const moveVec = new THREE.Vector3()
+            .addScaledVector(forward, dirVec.z * speed * delta)
+            .addScaledVector(right,   dirVec.x * speed * delta);
+
+          const pos = camera.position.clone().add(moveVec);
+          collideWithWalls(pos);
+          camera.position.copy(pos);
+
+          // send throttled pose
+          const now = performance.now();
+          if (now - lastSend > 50 && myId) {
+            const euler = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
+            socket.emit('player:move', {
+              x: camera.position.x, y: camera.position.y, z: camera.position.z,
+              rx: euler.x, ry: euler.y, rz: euler.z
+            });
+            lastSend = now;
+          }
+        }
+
+        // subtle spin on key
+        if (keyMesh && !doorOpen) {
+          keyMesh.rotation.y += 0.02;
+        }
+
+        renderer.render(scene, camera);
+      }
+      animate();
+
+      // Interact (E)
+      function tryInteract() {
+        const ray = new THREE.Raycaster();
+        ray.setFromCamera(new THREE.Vector2(0,0), camera);
+        const intersects = ray.intersectObjects(itemsGroup.children.concat(roomGroup.children), true);
+        if (intersects.length > 0) {
+          const obj = intersects[0].object;
+          if (obj === doorMesh && !doorOpen && keyTakenBy === myId) {
+            msg.textContent = 'Door opened!';
+            socket.emit('door:open', {});
+          } else if (obj.userData?.type === 'key' && !doorOpen) {
+            socket.emit('pickup:key', {});
+          } else if (obj.userData?.type === 'food') {
+            socket.emit('pickup:consume', { type: 'food', id: obj.userData.id });
+            food = Math.min(100, food + 25);
+            updateBars();
+          } else if (obj.userData?.type === 'water') {
+            socket.emit('pickup:consume', { type: 'water', id: obj.userData.id });
+            water = Math.min(100, water + 25);
+            updateBars();
+          }
+        }
+      }
+      document.addEventListener('keydown', (e) => {
+        if (e.code === 'KeyE') tryInteract();
+      });
+
+      // Drain meters over time
+      setInterval(() => {
+        if (!controls.isLocked || !myAlive) return;
+        food = Math.max(0, food - 0.25);
+        water = Math.max(0, water - 0.4);
+        updateBars();
+        if (food === 0 || water === 0) {
+          myAlive = false;
+          msg.textContent = 'You starved/dehydrated. Spectating until next room...';
+        }
+      }, 500);
+
+      // --- Multiplayer events ---
+      const others = new Map(); // id -> mesh
+
+      function ensurePlayerMesh(id) {
+        if (others.has(id)) return others.get(id);
+        const geo = new THREE.CapsuleGeometry(0.35, 1.0, 8, 16);
+        const mat = new THREE.MeshStandardMaterial({ color: 0x8aa1ff, roughness: 0.6, metalness: 0.2 });
+        const m = new THREE.Mesh(geo, mat);
+        m.castShadow = false; m.receiveShadow = false;
+        othersGroup.add(m);
+        others.set(id, m);
+        return m;
+      }
+
+      socket.on('state:init', (s) => {
+        myId = s.id;
+        myAlive = true;
+        doorOpen = s.doorOpen;
+        keyTakenBy = s.key.takenBy || null;
+        buildRoom({ size: s.size, doorPos: s.doorPos });
+        clearItems();
+        if (!keyTakenBy) spawnKey(s.key);
+        spawnPickups(s.foodPickups, 'food');
+        spawnPickups(s.waterPickups, 'water');
+
+        // place others
+        others.clear();
+        othersGroup.clear();
+        for (const [id, p] of Object.entries(s.players)) {
+          if (id === myId) continue;
+          const m = ensurePlayerMesh(id);
+          m.position.set(p.x, p.y-1.0, p.z);
+        }
+
+        // position camera
+        camera.position.set(s.you.x, s.you.y, s.you.z);
+        msg.textContent = '';
+      });
+
+      socket.on('player:join', ({id, player}) => {
+        if (id === myId) return;
+        const m = ensurePlayerMesh(id);
+        m.position.set(player.x, player.y-1.0, player.z);
+      });
+
+      socket.on('player:move', ({id, p}) => {
+        const m = ensurePlayerMesh(id);
+        m.position.set(p.x, p.y-1.0, p.z);
+      });
+
+      socket.on('player:leave', ({id}) => {
+        const m = others.get(id);
+        if (m) { othersGroup.remove(m); others.delete(id); }
+      });
+
+      socket.on('pickup:key', ({takenBy}) => {
+        keyTakenBy = takenBy;
+        if (keyMesh) { itemsGroup.remove(keyMesh); keyMesh = null; }
+        if (takenBy === myId) msg.textContent = 'You got the key! Open the door.';
+        else msg.textContent = 'Another player has the key.';
+      });
+
+      socket.on('door:open', () => {
+        doorOpen = true;
+        if (doorMesh) doorMesh.material.color.setHex(0x335533);
+      });
+
+      socket.on('room:new', (r) => {
+        doorOpen = false;
+        keyTakenBy = null;
+        myAlive = true;
+        food = 100; water = 100; updateBars();
+        buildRoom(r);
+        clearItems();
+        spawnKey(r.key);
+        spawnPickups(r.foodPickups, 'food');
+        spawnPickups(r.waterPickups, 'water');
+        msg.textContent = 'New room! Find the key.';
+      });
+
+      socket.on('pickup:consume', ({type, id}) => {
+        for (const m of itemsGroup.children) {
+          if (m.userData?.type === type && m.userData?.id === id) {
+            itemsGroup.remove(m);
+            break;
+          }
+        }
+      });
+
+      // Resize
+      window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+    </script>
+  </body>
+</html>
